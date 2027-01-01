@@ -1,92 +1,155 @@
-import streamlit as st
 import pandas as pd
 import numpy as np
-import plotly.express as px
-import yfinance as yf
-import plotly.graph_objects as go
+import streamlit as st
+import matplotlib.pyplot as plt
+from matplotlib.ticker import PercentFormatter
+from risk import sample, portfolio, forecasts, simulate, stress
 
-# Configure Streamlit page settings for a full-width institutional-style dashboard
-st.set_page_config(page_title="Hedge Fund Risk Terminal", layout="wide")
+st.set_page_config(
+    page_title="Risk Terminal", layout="wide", initial_sidebar_state="expanded"
+)
 
-# --- APPLICATION HEADER / TERMINAL TITLE ---
-st.title("Institutional Risk & Stress Terminal")
-st.markdown("### Portfolio Solvency & Value at Risk (VaR) Engine")
-st.divider()
 
-# --- USER INPUT PANEL: PORTFOLIO CONSTRUCTION ---
-# Sidebar allows users to define the portfolio assets and risk parameters
-st.sidebar.header("Portfolio Configuration")
-tickers_input = st.sidebar.text_input("Enter Assets (comma separated)", "SPY, QQQ, TSLA, BTC-USD")
-initial_investment = st.sidebar.number_input("Portfolio Value ($)", 100000, 10000000, 1000000)
-confidence_level = st.sidebar.slider("Confidence Level (%)", 90, 99, 95)
+@st.cache_data(ttl=3600)
+def market(names):
+    import yfinance as yf
 
-# --- DATA PREPARATION ---
-# Convert comma-separated asset input into a cleaned list of ticker symbols
-tickers = [t.strip().upper() for t in tickers_input.split(",")]
+    px = yf.download(
+        list(names),
+        start="2007-01-01",
+        auto_adjust=True,
+        multi_level_index=True,
+        progress=False,
+    )["Close"]
+    return px.loc[:, list(names)].dropna()
 
-if st.button("EXECUTE QUANTITATIVE STRESS TEST"):
-    with st.spinner("Analyzing Global Market Covariance..."):
-        
-        # 1. DATA ACQUISITION
-        # Download 1 year of historical closing price data for the selected assets
-        data = yf.download(tickers, period="1y")['Close']
-        returns = data.pct_change().dropna()
-        
-        # 2. PORTFOLIO RETURN CALCULATION
-        # Construct an equal-weight portfolio and compute daily portfolio returns
-        weights = np.array([1/len(tickers)] * len(tickers)) # Equal weighted for now
-        port_returns = returns.dot(weights)
-        
-        # Calculate cumulative returns and core portfolio statistics
-        cumulative_returns = (1 + port_returns).cumprod()
-        total_return = (cumulative_returns.iloc[-1] - 1) * 100
-        ann_vol = port_returns.std() * np.sqrt(252)
-        sharpe = (port_returns.mean() / port_returns.std()) * np.sqrt(252)
 
-        # 3. VALUE AT RISK (VaR) ESTIMATION
-        # Estimate parametric Value at Risk using the empirical return distribution
-        var_percentile = np.percentile(port_returns, 100 - confidence_level)
-        potential_loss = initial_investment * var_percentile
+st.sidebar.header("Portfolio")
+offline = (
+    st.sidebar.radio("Price history", ["Monthly sample", "Yahoo Finance (daily)"])
+    == "Monthly sample"
+)
+if offline:
+    px = sample()
+else:
+    names = tuple(
+        dict.fromkeys(
+            st.sidebar.text_input("Symbols", "SPY TLT GLD")
+            .upper()
+            .replace(",", " ")
+            .split()
+        )
+    )
+    try:
+        if not 1 <= len(names) <= 10:
+            raise ValueError()
+        px = market(names)
+        if px.empty:
+            raise ValueError()
+    except Exception:
+        st.error(
+            "No common prices. Check connectivity and enter 1–10 valid tickers or select the sample."
+        )
+        st.stop()
+capital = st.sidebar.number_input(
+    "Portfolio value (USD)", 1000, 1000000000, 1000000, 10000
+)
+conf = st.sidebar.select_slider("Confidence (%)", [90, 95, 97.5, 99], value=95) / 100
+unit, annual, window = ("month", 12, 60) if offline else ("session", 252, 252)
+weights = np.ones(len(px.columns)) / len(px.columns)
+if st.sidebar.checkbox("Custom weights"):
+    weights = (
+        np.array([st.sidebar.number_input(f"{s} (%)", 0.0, 100.0, 0.0) for s in px])
+        / 100
+    )
+try:
+    r = portfolio(px, weights)
+    b, latest = forecasts(r, window, conf)
+except ValueError as exc:
+    st.error(str(exc))
+    st.stop()
 
-        # --- PERFORMANCE METRICS DISPLAY ---
-        # Display key institutional portfolio metrics in a dashboard format
-        col1, col2, col3, col4 = st.columns(4)
-        col1.metric("Total Annual Return", f"{total_return:.2f}%")
-        col2.metric("Annualized Volatility", f"{ann_vol*100:.2f}%")
-        col3.metric("Sharpe Ratio", f"{sharpe:.2f}")
-        col4.metric(f"VaR ({confidence_level}%)", f"${abs(potential_loss):,.2f}", delta="-Potential Loss", delta_color="inverse")
+st.title("Portfolio Risk Terminal")
+st.caption(
+    "   •   ".join(f"{s} {w:.1%}" for s, w in zip(px, weights))
+    + f"   |   {px.index[0]:%b %Y} to {px.index[-1]:%b %Y}   |   {window}-{unit} lookback"
+)
+models = ["Historical", "Gaussian"]
+hits = b[models].lt(b.Loss, axis=0)
+for col, name in zip(st.columns(4), [*models, "Historical ES", "Expected breach rate"]):
+    if name in models:
+        col.metric(name + " breaches", f"{hits[name].mean():.2%}")
+        col.caption(f"{hits[name].sum()} of {len(b)} observations")
+    elif name in latest:
+        col.metric(name, f"${capital*latest[name]:,.0f}")
+        col.caption(f"{conf:.1%} expected shortfall, next {unit}")
+    else:
+        col.metric(name, f"{1-conf:.2%}")
+        col.caption(f"{len(b)*(1-conf):.1f} expected")
+check, history, future = st.tabs(
+    ["VaR backtest", "Performance & stress", "Monte Carlo"]
+)
+with check:
+    st.subheader(f"Portfolio losses and {conf:.1%} VaR")
+    fig, ax = plt.subplots(figsize=(12, 3.6), layout="constrained")
+    fig.patch.set_facecolor("#101c2c")
+    ax.set_facecolor("#101c2c")
+    ax.fill_between(
+        b.index, 0, b.Loss, color="#466383", alpha=0.75, label="Loss (+) / gain (−)"
+    )
+    for name, color in zip(models, ["#54e6c1", "#ffc76b"]):
+        ax.plot(b.index, b[name], color=color, lw=1.45, label=name)
+    out = b[hits.Historical]
+    ax.scatter(
+        out.index, out.Loss, s=18, color="#ff7889", label="Historical breach", zorder=4
+    )
+    ax.yaxis.set_major_formatter(PercentFormatter(1))
+    ax.tick_params(colors="#c8d5e8")
+    ax.grid(axis="y", alpha=0.12)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    ax.legend(ncol=4, frameon=False, labelcolor="white", loc="upper center")
+    ax.margins(y=0.22, x=0.01)
+    st.pyplot(fig)
+    plt.close(fig)
+    st.write(
+        f"VaR for the next {unit} is USD {capital*latest.Historical:,.0f} under the historical model and USD {capital*latest.Gaussian:,.0f} under the Gaussian model."
+    )
+    st.caption(
+        "Each forecast uses only prior observations. A breach means the realized loss exceeded the forecast. ES averages losses at or above historical VaR."
+    )
+    st.download_button("Export forecasts (CSV)", b.to_csv(), "backtest.csv")
+with history:
+    wealth = (1 + r).cumprod()
+    drawdown = wealth / wealth.cummax().clip(lower=1) - 1
+    a, c, d, e = st.columns(4)
+    a.metric("CAGR", f"{wealth.iloc[-1]**(annual/len(r))-1:.2%}")
+    c.metric("Annual volatility", f"{r.std()*np.sqrt(annual):.2%}")
+    d.metric(
+        "Sharpe ratio (0% risk-free rate)",
+        f"{r.mean()/r.std()*np.sqrt(annual):.2f}" if r.std() else "N/A",
+    )
+    e.metric("Max drawdown", f"{drawdown.min():.2%}")
+    st.line_chart(wealth * capital, y_label="USD")
+    st.area_chart(drawdown * 100, y_label="Drawdown (%)")
+    st.subheader("Stress tests")
+    for name, change in stress(r).items():
+        st.write(f"{name}   |   {change:+.2%}   |   USD {change*capital:+,.0f}")
+    st.caption("Returns assume rebalancing each period and exclude trading costs.")
+with future:
+    st.subheader("One-year simulation (10,000 paths)")
+    paths = simulate(r, annual) * capital
 
-        # --- HISTORICAL PERFORMANCE VISUALIZATION ---
-        # Plot portfolio equity curve to visualize historical performance and drawdowns
-        st.subheader("Historical Drawdown & Performance")
-        
-        fig = go.Figure()
-        fig.add_trace(go.Scatter(x=cumulative_returns.index, y=cumulative_returns, name="Portfolio Performance", line=dict(color='#00FFCC')))
-        fig.update_layout(template="plotly_dark", title="Equity Curve (1Y Historical)")
-        st.plotly_chart(fig, use_container_width=True)
-
-        # --- MONTE CARLO RISK SIMULATION ---
-        # Simulate potential future portfolio paths using geometric Brownian motion
-        st.subheader("1,000 Path Monte Carlo Simulation")
-        simulations = 1000
-        days = 252
-        dt = 1/252
-        
-        last_price = initial_investment
-        simulation_df = pd.DataFrame()
-
-        # Generate simulated price trajectories based on historical return statistics
-        for x in range(simulations):
-            prices = [last_price]
-            for _ in range(days):
-                prices.append(prices[-1] * np.exp((port_returns.mean() - 0.5 * port_returns.std()**2) * dt + 
-                              port_returns.std() * np.sqrt(dt) * np.random.normal()))
-            simulation_df[x] = prices
-
-        # Plot simulated portfolio value distributions
-        fig_sim = px.line(simulation_df, title=f"Future 1-Year Probability Paths for {tickers_input}", labels={'value': 'Portfolio Value', 'index': 'Trading Days'})
-        fig_sim.update_layout(showlegend=False, template="plotly_dark")
-        st.plotly_chart(fig_sim, use_container_width=True)
-        
-        # Final interpretation of Value at Risk for user readability
-        st.success(f"**Analysis Complete:** Your portfolio has a {100-confidence_level}% chance of losing more than ${abs(potential_loss):,.2f} in a single day.")
+    bands = pd.DataFrame(
+        np.percentile(paths, [5, 50, 95], axis=0).T,
+        columns=["P05", "Median", "P95"],
+        index=range(1, annual + 1),
+    )
+    bands.loc[0] = capital
+    st.line_chart(bands.sort_index(), x_label=unit.title(), y_label="USD")
+    st.write(
+        f"{(paths[:,-1]<capital).mean():.1%} of paths ended below the initial investment."
+    )
+    st.caption(
+        "Independent normal log returns fitted to full history. Constant parameters can understate extreme losses."
+    )
